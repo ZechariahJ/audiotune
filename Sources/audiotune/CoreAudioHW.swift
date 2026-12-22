@@ -59,6 +59,47 @@ enum CoreAudioHW {
         return list.contains { $0.mNumberChannels > 0 }
     }
 
+    /// Number of input streams (e.g. a headset's microphone) on a device. Each
+    /// one is a separate buffer in an IO proc's input list.
+    static func inputStreamCount(_ deviceID: AudioDeviceID) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr else { return 0 }
+        return Int(size) / MemoryLayout<AudioStreamID>.stride
+    }
+
+    /// Turn off the first `count` input streams for one IO proc. Their buffers
+    /// keep their place in the input list but arrive with a nil data pointer.
+    static func disableInputStreams(first count: Int, of deviceID: AudioDeviceID,
+                                    for ioProcID: @escaping AudioDeviceIOProcID) -> OSStatus {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyIOProcStreamUsage,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        var status = AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size)
+        guard status == noErr else { return status }
+
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size), alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment)
+        defer { raw.deallocate() }
+        memset(raw, 0, Int(size))
+        let usage = raw.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+        usage.pointee.mIOProc = unsafeBitCast(ioProcID, to: UnsafeMutableRawPointer.self)
+        status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, raw)
+        guard status == noErr else { return status }
+
+        let flagsOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!
+        let flags = raw.advanced(by: flagsOffset).assumingMemoryBound(to: UInt32.self)
+        for i in 0..<min(count, Int(usage.pointee.mNumberStreams)) { flags[i] = 0 }
+        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, raw)
+    }
+
     static func deviceName(_ deviceID: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,

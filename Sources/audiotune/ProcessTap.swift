@@ -9,6 +9,10 @@ import AudioToolbox
 // via raw pointer; a torn Float read for a volume knob is acceptable.
 final class TapRenderContext: @unchecked Sendable {
     var gain: Float = 1.0
+    // Index of the tap's buffer in the callback's input list. The aggregate
+    // lists the output device's own inputs first (a headset's microphone), then
+    // the tap. Set before the IO proc starts, constant afterwards.
+    var tapBufferIndex = 0
     // Lightweight instrumentation so we can confirm audio is really flowing.
     var peak: Float = 0
     var frames: UInt64 = 0
@@ -43,15 +47,13 @@ private let renderCallback: AudioDeviceIOProc = {
     }
 
     var peak: Float = 0
-    let pairs = min(input.count, output.count)
-    for i in 0..<pairs {
-        let inBuf = input[i]
-        let outBuf = output[i]
-        guard let src = inBuf.mData, let dst = outBuf.mData else {
-            if let dst = outBuf.mData { memset(dst, 0, Int(outBuf.mDataByteSize)) }
-            continue
-        }
-        let copyBytes = min(inBuf.mDataByteSize, outBuf.mDataByteSize)
+    var written = 0
+    // Only ever render the tap's buffer. If it is missing, play silence rather
+    // than fall back to another input, which would be the user's microphone.
+    let tapIndex = ctx.tapBufferIndex
+    if tapIndex < input.count, output.count > 0,
+       let src = input[tapIndex].mData, let dst = output[0].mData {
+        let copyBytes = min(input[tapIndex].mDataByteSize, output[0].mDataByteSize)
         let count = Int(copyBytes) / MemoryLayout<Float32>.size
         let s = src.assumingMemoryBound(to: Float32.self)
         let d = dst.assumingMemoryBound(to: Float32.self)
@@ -62,20 +64,19 @@ private let renderCallback: AudioDeviceIOProc = {
             if a > peak { peak = a }
         }
         // If the output buffer is larger than what we filled, silence the rest.
-        if outBuf.mDataByteSize > copyBytes {
-            memset(dst.advanced(by: Int(copyBytes)), 0, Int(outBuf.mDataByteSize - copyBytes))
+        if output[0].mDataByteSize > copyBytes {
+            memset(dst.advanced(by: Int(copyBytes)), 0, Int(output[0].mDataByteSize - copyBytes))
         }
+        written = 1
+        ctx.frames &+= UInt64(count)
     }
-    // Silence any output buffers we had no input for.
-    for i in pairs..<output.count {
+    // Silence any output buffers we didn't fill.
+    for i in written..<output.count {
         if let dst = output[i].mData { memset(dst, 0, Int(output[i].mDataByteSize)) }
     }
 
     if peak > ctx.peak { ctx.peak = peak }
     ctx.callbacks &+= 1
-    if input.count > 0 {
-        ctx.frames &+= UInt64(input[0].mDataByteSize) / UInt64(MemoryLayout<Float32>.size)
-    }
     return noErr
 }
 
@@ -132,7 +133,8 @@ final class ProcessTap: @unchecked Sendable {
 
         // 2) Build a private aggregate device: the real output device for
         //    playback + the tap as an input source, in one synchronized IOProc.
-        guard let outputUID = CoreAudioHW.defaultOutputDeviceUID() else {
+        guard let outputID = CoreAudioHW.defaultOutputDeviceID(),
+              let outputUID = CoreAudioHW.deviceUID(outputID) else {
             Log.msg("ProcessTap[\(appName)]: no default output device UID")
             teardown()
             return false
@@ -163,6 +165,11 @@ final class ProcessTap: @unchecked Sendable {
         }
         Log.msg("ProcessTap[\(appName)]: aggregate created id =", aggregateID, "output =", outputUID)
 
+        // Headsets that are one device for both directions (most USB earbuds)
+        // put their microphone ahead of the tap in the aggregate's inputs.
+        let micStreams = CoreAudioHW.inputStreamCount(outputID)
+        context.tapBufferIndex = micStreams
+
         // 3) Install and start the realtime IO callback.
         let clientData = Unmanaged.passUnretained(context).toOpaque()
         status = AudioDeviceCreateIOProcID(aggregateID, renderCallback, clientData, &ioProcID)
@@ -170,6 +177,12 @@ final class ProcessTap: @unchecked Sendable {
             Log.msg("ProcessTap[\(appName)]: CreateIOProcID FAILED status =", fourCC(status))
             teardown()
             return false
+        }
+
+        // We never want the microphone, so don't let this IO proc open it.
+        if micStreams > 0, let ioProcID {
+            let status = CoreAudioHW.disableInputStreams(first: micStreams, of: aggregateID, for: ioProcID)
+            Log.msg("ProcessTap[\(appName)]: disabling \(micStreams) mic stream(s), status =", fourCC(status))
         }
 
         status = AudioDeviceStart(aggregateID, ioProcID)
