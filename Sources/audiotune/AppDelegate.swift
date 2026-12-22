@@ -313,17 +313,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
+        // Bake the color into the image instead of using a template image: the
+        // status-bar button resolves to VibrantLight even when the menu bar is
+        // dark, and macOS ignores contentTintColor there, so a template glyph is
+        // drawn black. Follow the *system* appearance (not the app's Light/Dark
+        // preference, which only governs the window).
+        let color: NSColor = Self.systemPrefersDark ? .white : .black
         let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         let image = NSImage(systemSymbolName: "slider.vertical.3", accessibilityDescription: "AudioTune")?
             .withSymbolConfiguration(config)
-        image?.isTemplate = true
+        image?.isTemplate = false
         button.image = image
-
-        // Tint explicitly rather than relying on template auto-tinting: the
-        // status-bar button resolves to VibrantLight even when the menu bar is
-        // dark, which would draw the glyph black. Follow the *system* appearance
-        // (not the app's Light/Dark preference, which only governs the window).
-        button.contentTintColor = Self.systemPrefersDark ? .white : .black
     }
 
     /// Reads the global appearance, independent of any NSApp.appearance override.
